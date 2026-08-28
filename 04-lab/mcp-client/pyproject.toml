@@ -8,7 +8,12 @@ dependencies = [
     "google-adk>=0.1.0",
     "google-generativeai>=0.8.0",
     "mcp>=1.17.0",
-    "fastmcp>=2.12.4",
     "python-dotenv>=1.1.1",
     "httpx>=0.28.1",
 ]
+
+[dependency-groups]
+dev = ["pytest>=8.0.0", "ruff>=0.16.0"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

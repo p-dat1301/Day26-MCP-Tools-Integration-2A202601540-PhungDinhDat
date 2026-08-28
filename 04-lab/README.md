@@ -1,89 +1,91 @@
-# Lab 04 — Weather Agent with Remote MCP Server
+# Lab 04 — Versioned Weather MCP
 
-A weather agent built with Google ADK that connects to an MCP server via Streamable HTTP transport.
-
-## Architecture
+Practical use: client gets city weather through authenticated MCP, while v1 clients remain usable during migration.
 
 ```
-┌─────────────────┐   Streamable HTTP    ┌─────────────────┐      REST       ┌─────────────────┐
-│   ADK Agent     │ ──────────────────── │   MCP Server    │ ─────────────── │  WeatherAPI.com │
-│  (mcp-client)   │   localhost:8085/mcp │  (mcp-server)   │                 │                 │
-└─────────────────┘                      └─────────────────┘                 └─────────────────┘
+MCP client / ADK ── Bearer Streamable HTTP ──> FastMCP /mcp ──> WeatherAPI
+                                      └──────> server://info
 ```
 
-## Tools
+## Server contract
 
-| Tool | Description |
-|------|-------------|
-| `get_current_weather(city)` | Get current weather conditions for a city |
-| `get_forecast(city, days)` | Get weather forecast (1–3 days) |
-| `health_check()` | Verify server is running |
+Exactly two tools:
 
-## ADK làm gì trong Lab này?
+| Tool | Input | Output | State |
+|---|---|---|---|
+| `get_weather(city)` | `{"city":"Hanoi"}` | plain text current conditions | deprecated v1 |
+| `get_weather_v2(city, include_forecast=False, units="celsius")` | `{"city":"Hanoi","include_forecast":true,"units":"fahrenheit"}` | JSON current weather; optional one-day forecast | supported v2 |
 
-ADK (Agent Development Kit) đóng vai trò **MCP Client** 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                                                                 │
-│  1. KẾT NỐI tới MCP Server qua Streamable HTTP                  │
-│     StreamableHTTPConnectionParams(url="localhost:8085/mcp")    │
-│                                                                 │
-│  2. KHÁM PHÁ tools tự động (list_tools)                         │
-│     McpToolset → tự hỏi server "anh có tool gì?"                │
-│     → nhận về: get_current_weather, get_forecast, health_check  │
-│                                                                 │
-│  3. TRUYỀN tools cho LLM (Gemini)                               │
-│     Agent(model="gemini-2.5-flash", tools=[weather_tools])      │
-│     → Gemini biết nó có thể gọi 3 tools trên                    │
-│                                                                 │
-│  4. ĐIỀU PHỐI vòng lặp Function Calling                         │
-│     User hỏi → Gemini chọn tool → ADK gọi MCP Server            │
-│     → nhận kết quả → đưa lại cho Gemini tổng hợp                │
-│                                                                 │
-│  5. CUNG CẤP giao diện web (adk web)                            │
-│     → http://localhost:8000 để chat với agent                   │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-So với bài 02 (viết client thủ công bằng `mcp.ClientSession`), ADK giúp bạn **không phải viết vòng lặp function calling thủ công** nữa. Toàn bộ luồng list_tools → model quyết định → call_tool → model tổng hợp được ADK xử lý tự động.
+`server://info` returns JSON `version: "2.0.0"`, tool state, migration: replace `get_weather(city)` with `get_weather_v2(city)`; add options only when wanted.
 
 ## Setup
 
-### 1. MCP Server
-
 ```bash
 cd mcp-server
-uv sync
-
-# Set your WeatherAPI key (get one free at https://weatherapi.com)
-export WEATHERAPI_KEY="your_weatherapi_key"
-
-# Start the server (runs on port 8085 by default)
+cp .env.example .env
+# Set WEATHERAPI_KEY and MCP_AUTH_TOKEN locally. Never commit .env.
+uv sync --locked
 uv run python weather.py
 ```
 
-The server will be available at `http://localhost:8085/mcp`.
+Server runs Streamable HTTP at `http://localhost:8085/mcp`. Missing `MCP_AUTH_TOKEN` denies all requests. Token never logged.
 
-### 2. ADK Agent (Client)
+Token boundary commands, with server running:
+
+```bash
+curl -i http://localhost:8085/mcp                 # expected 401
+curl -i -H 'Authorization: Bearer invalid' http://localhost:8085/mcp  # expected 401
+curl -i -H "Authorization: Bearer $MCP_AUTH_TOKEN" http://localhost:8085/mcp # expected MCP HTTP response, not 401
+```
+
+Use MCP initialize/list-tools flow after auth. `GET` is transport-level boundary probe, not weather call.
+
+## Metadata client
 
 ```bash
 cd mcp-client
-uv sync
-
-# Create .env file with your Gemini API key
-echo "GOOGLE_API_KEY=your_gemini_api_key" > .env
-
-# Start ADK web interface
-uv run adk web
+cp .env.example .env
+# Set MCP_AUTH_TOKEN; GOOGLE_API_KEY only needed for ADK.
+uv sync --locked
+uv run python versioned_client.py
 ```
 
-Open http://localhost:8000 in your browser, select `weather_agent`, and ask about the weather.
+`versioned_client.py` initializes session, reads `server://info`, lists tools, chooses `get_weather_v2`, falls back to v1 only when v2 absent, then calls chosen tool. No live API call in tests.
 
-## Configuration
+ADK uses installed `StreamableHTTPConnectionParams(headers=...)`; it requires `MCP_AUTH_TOKEN` before connecting.
 
-| Variable | Where | Description |
-|----------|-------|-------------|
-| `WEATHERAPI_KEY` | mcp-server | API key from weatherapi.com |
-| `GOOGLE_API_KEY` | mcp-client/.env | Gemini API key |
-| `PORT` | mcp-server (env) | Override server port (default: 8085) |
+## Claude Code
+
+Export the same token used by `mcp-server/.env`, then register the local HTTP server:
+
+```bash
+export MCP_AUTH_TOKEN="replace-with-your-local-token"
+claude mcp add --transport http weather http://localhost:8085/mcp
+```
+
+For a project-scoped `.mcp.json`, Claude Code supports environment-variable expansion in HTTP headers:
+
+```json
+{
+  "mcpServers": {
+    "weather": {
+      "type": "http",
+      "url": "http://localhost:8085/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCP_AUTH_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+Do not commit `.mcp.json` when it contains a literal token. Keep `MCP_AUTH_TOKEN` in the shell or an ignored local env file.
+
+## Verify
+
+```bash
+cd mcp-server && uv sync --locked && uv run ruff check . && uv run pytest -q && uv lock --check
+cd ../mcp-client && uv sync --locked && uv run ruff check . && uv run pytest -q && uv lock --check
+```
+
+Expected: lint clean, offline tests pass, locks current. Tests never call WeatherAPI or Gemini.
